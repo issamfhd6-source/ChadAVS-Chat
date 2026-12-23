@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -35,6 +36,7 @@ class ChatActivity : Activity() {
     private lateinit var messagesContainer: LinearLayout
     private lateinit var scrollView: ScrollView
     private lateinit var subtitleView: TextView
+    private lateinit var pinnedBar: TextView
     private lateinit var messageInput: EditText
     private lateinit var replyBar: LinearLayout
     private lateinit var replyTextView: TextView
@@ -56,6 +58,7 @@ class ChatActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ErrorLogger.init(this)
+        SecurityVault.applyScreenSecurity(this)
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
 
         val prefs = getSharedPreferences("chadavs_prefs", Context.MODE_PRIVATE)
@@ -68,6 +71,7 @@ class ChatActivity : Activity() {
 
         store = MessageStore(this)
         store.markRoomRead(roomId)
+        BackupManager.purgeExpiredMessages(this, store, roomId)
         encKey = store.getRoom(roomId)?.encryptionKey ?: ""
         voiceRecorder = VoiceRecorder(this)
 
@@ -84,13 +88,12 @@ class ChatActivity : Activity() {
                     runOnUiThread {
                         ChadNotifier.playQuickFeedback(this)
                         renderMessages()
-                        scrollToBottom()
                     }
                     network.sendAckPacket(roomId, msg.msgUid, 3, encKey)
                 }
             },
-            onStatusUpdate = { msgUid, st ->
-                store.updateMessageStatus(msgUid, st)
+            onStatusUpdate = { uid, st ->
+                store.updateMessageStatus(uid, st)
                 runOnUiThread { renderMessages() }
             },
             onTyping = { rId, sender ->
@@ -99,11 +102,16 @@ class ChatActivity : Activity() {
                     subtitleView.postDelayed({ updateSubtitle() }, 2500)
                 }
             },
-            onCallInvite = { rId, caller, isVideo, _ ->
+            onCallInvite = { rId, caller, isVideo, callCode ->
                 if (rId == roomId) {
                     runOnUiThread {
                         val kind = if (isVideo) "فيديو 🎥" else "صوتية 📞"
-                        Toast.makeText(this, "دعوة مكالمة $kind من $caller", Toast.LENGTH_LONG).show()
+                        AlertDialog.Builder(this)
+                            .setTitle("مكالمة $kind واردة")
+                            .setMessage("من: $caller")
+                            .setPositiveButton("رد") { _, _ -> openCallScreen(callCode, isVideo, caller) }
+                            .setNegativeButton("رفض", null)
+                            .show()
                     }
                 }
             },
@@ -120,7 +128,6 @@ class ChatActivity : Activity() {
             background = ChadLogoBackground(isDark)
         }
 
-        // الشريط العلوي
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor(if (isDark) "#DD0D1B24" else "#EE0F6B5B"))
@@ -128,7 +135,6 @@ class ChatActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val backBtn = iconBtn("↩") { finish() }
         val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -138,7 +144,7 @@ class ChatActivity : Activity() {
         infoCol.addView(TextView(this).apply {
             text = roomTitle
             setTextColor(Color.WHITE)
-            textSize = 17f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
         })
@@ -149,13 +155,26 @@ class ChatActivity : Activity() {
         infoCol.addView(subtitleView)
         updateSubtitle()
 
-        header.addView(backBtn)
+        header.addView(iconBtn("↩") { finish() })
         header.addView(infoCol)
-        header.addView(iconBtn("📞") { startCallInvite(false) })
-        header.addView(iconBtn("🎥") { startCallInvite(true) })
+        header.addView(iconBtn("📞") { startCall(false) })
+        header.addView(iconBtn("🎥") { startCall(true) })
         header.addView(iconBtn("⋮") { showMenuDialog() })
 
-        // منطقة الرسائل
+        pinnedBar = TextView(this).apply {
+            setBackgroundColor(Color.parseColor(if (isDark) "#DD17303E" else "#E6D9F2EC"))
+            setTextColor(Color.parseColor(if (isDark) "#00E5B4" else "#0F6B5B"))
+            textSize = 12f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            maxLines = 1
+            setOnClickListener {
+                BackupManager.setPinnedText(this@ChatActivity, roomId, "")
+                updatePinnedBar()
+                Toast.makeText(this@ChatActivity, "تم إلغاء التثبيت", Toast.LENGTH_SHORT).show()
+            }
+        }
+        updatePinnedBar()
+
         scrollView = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
@@ -166,7 +185,6 @@ class ChatActivity : Activity() {
         }
         scrollView.addView(messagesContainer)
 
-        // شريط معاينة الرد
         replyBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor(if (isDark) "#EE162A36" else "#EEF2F7F6"))
@@ -183,7 +201,6 @@ class ChatActivity : Activity() {
         replyBar.addView(replyTextView)
         replyBar.addView(iconBtn("✕") { clearReply() })
 
-        // شريط الإرسال
         val inputBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor(if (isDark) "#EE0D1B24" else "#FFFFFFFF"))
@@ -191,7 +208,6 @@ class ChatActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val emojiBtn = iconBtn("😊") { showEmojiPicker() }
         messageInput = EditText(this).apply {
             hint = "اكتب رسالة..."
             setHintTextColor(Color.parseColor("#8CA1AC"))
@@ -218,20 +234,20 @@ class ChatActivity : Activity() {
 
         micBtn = iconBtn("🎤") { toggleVoiceRecording() }
         val sendBtn = Button(this).apply {
-            text = "➤"
-            textSize = 16f
+            text = "➤"; textSize = 16f
             setTextColor(Color.parseColor("#062019"))
             background = roundedBg("#00E5B4", 22f)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(4) }
-            setOnClickListener { sendTextMessage() }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(4) }
+            setOnClickListener { sendTextMessage(messageInput.text.toString().trim()) }
         }
 
-        inputBar.addView(emojiBtn)
+        inputBar.addView(iconBtn("⚡") { showQuickToolsDialog() })
         inputBar.addView(messageInput)
         inputBar.addView(micBtn)
         inputBar.addView(sendBtn)
 
         root.addView(header)
+        root.addView(pinnedBar)
         root.addView(scrollView)
         root.addView(replyBar)
         root.addView(inputBar)
@@ -240,9 +256,8 @@ class ChatActivity : Activity() {
 
     private fun renderMessages() {
         messagesContainer.removeAllViews()
-        val list = store.getMessages(roomId, searchFilter)
-        list.forEach { msg -> addBubble(msg) }
-        scrollToBottom()
+        store.getMessages(roomId, searchFilter).forEach { addBubble(it) }
+        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun addBubble(msg: ChatMessage) {
@@ -253,21 +268,16 @@ class ChatActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, dp(3), 0, dp(3)) }
         }
-
         val bgHex = if (msg.isMine) {
             if (isDark) "#0E5245" else "#D9FDD3"
         } else {
             if (isDark) "#1A2E3A" else "#FFFFFF"
         }
-
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(bgHex, 15f)
             setPadding(dp(12), dp(8), dp(12), dp(7))
-            setOnLongClickListener {
-                showMessageActions(msg)
-                true
-            }
+            setOnLongClickListener { showMessageActions(msg); true }
         }
 
         if (!msg.isMine) {
@@ -278,7 +288,6 @@ class ChatActivity : Activity() {
                 typeface = Typeface.DEFAULT_BOLD
             })
         }
-
         if (msg.replyPreview.isNotBlank()) {
             bubble.addView(TextView(this).apply {
                 text = "↩ ${msg.replyPreview}"
@@ -291,20 +300,17 @@ class ChatActivity : Activity() {
         }
 
         if (msg.msgType == "voice" && msg.mediaBase64.isNotEmpty()) {
-            val playBtn = Button(this).apply {
-                text = "▶ تشغيل رسالة صوتية"
+            bubble.addView(Button(this).apply {
+                text = "▶ رسالة صوتية"
                 textSize = 13f
                 setTextColor(Color.WHITE)
                 background = roundedBg("#00A884", 12f)
                 setPadding(dp(12), dp(6), dp(12), dp(6))
                 setOnClickListener {
                     text = "⏸ جاري التشغيل..."
-                    voiceRecorder.playBase64(msg.mediaBase64) {
-                        runOnUiThread { text = "▶ تشغيل رسالة صوتية" }
-                    }
+                    voiceRecorder.playBase64(msg.mediaBase64) { runOnUiThread { text = "▶ رسالة صوتية" } }
                 }
-            }
-            bubble.addView(playBtn)
+            })
         } else {
             bubble.addView(TextView(this).apply {
                 text = msg.text
@@ -314,31 +320,22 @@ class ChatActivity : Activity() {
             })
         }
 
-        val tick = if (msg.isMine) {
-            when (msg.status) {
-                3 -> " ✓✓"
-                2 -> " ✓✓"
-                else -> " ✓"
-            }
-        } else ""
-
+        val star = if (BackupManager.isStarred(this, msg.msgUid)) "⭐ " else ""
+        val tick = if (msg.isMine) (if (msg.status >= 2) " ✓✓" else " ✓") else ""
         bubble.addView(TextView(this).apply {
-            text = "${timeFormat.format(Date(msg.timestamp))}$tick"
+            text = "$star${timeFormat.format(Date(msg.timestamp))}$tick"
             setTextColor(
                 if (msg.isMine && msg.status == 3) Color.parseColor("#53BDEB")
                 else Color.parseColor(if (isDark) "#9CB4BE" else "#647680")
             )
             textSize = 10f
             gravity = Gravity.END
-            setPadding(0, dp(2), 0, 0)
         })
-
         row.addView(bubble)
         messagesContainer.addView(row)
     }
 
-    private fun sendTextMessage() {
-        val text = messageInput.text.toString().trim()
+    private fun sendTextMessage(text: String) {
         if (text.isEmpty()) return
         val msg = ChatMessage(
             msgUid = UUID.randomUUID().toString(),
@@ -358,9 +355,7 @@ class ChatActivity : Activity() {
         store.saveMessage(msg, incrementUnread = false)
         renderMessages()
         network.sendChatMessage(msg, encKey) { ok ->
-            if (!ok) runOnUiThread {
-                Toast.makeText(this, "تم حفظ الرسالة — تأكد من الإنترنت", Toast.LENGTH_SHORT).show()
-            }
+            if (!ok) runOnUiThread { Toast.makeText(this, "محفوظة — تحقق من الإنترنت", Toast.LENGTH_SHORT).show() }
         }
     }
 
@@ -370,25 +365,14 @@ class ChatActivity : Activity() {
             return
         }
         if (!voiceRecorder.isRecording) {
-            if (voiceRecorder.startRecording()) {
-                micBtn.text = "⏹"
-                Toast.makeText(this, "جاري التسجيل... اضغط للإرسال", Toast.LENGTH_SHORT).show()
-            }
+            if (voiceRecorder.startRecording()) micBtn.text = "⏹"
         } else {
             micBtn.text = "🎤"
-            val encoded = voiceRecorder.stopAndEncodeBase64()
-            if (encoded.isNullOrEmpty()) return
+            val encoded = voiceRecorder.stopAndEncodeBase64() ?: return
             val msg = ChatMessage(
-                msgUid = UUID.randomUUID().toString(),
-                roomId = roomId,
-                senderId = myId,
-                senderName = myName,
-                text = "رسالة صوتية",
-                msgType = "voice",
-                isMine = true,
-                timestamp = System.currentTimeMillis(),
-                status = 1,
-                mediaBase64 = encoded
+                msgUid = UUID.randomUUID().toString(), roomId = roomId, senderId = myId,
+                senderName = myName, text = "رسالة صوتية", msgType = "voice",
+                isMine = true, timestamp = System.currentTimeMillis(), status = 1, mediaBase64 = encoded
             )
             store.saveMessage(msg, incrementUnread = false)
             renderMessages()
@@ -397,101 +381,100 @@ class ChatActivity : Activity() {
     }
 
     private fun showMessageActions(msg: ChatMessage) {
-        val actions = arrayOf("رد على الرسالة ↩", "نسخ النص 📋", "حذف الرسالة 🗑")
-        AlertDialog.Builder(this)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> {
-                        replyToUid = msg.msgUid
-                        replyPreview = if (msg.msgType == "voice") "🎤 رسالة صوتية" else msg.text.take(40)
-                        replyTextView.text = "رد على: $replyPreview"
-                        replyBar.visibility = View.VISIBLE
-                    }
-                    1 -> {
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("chat", msg.text))
-                        Toast.makeText(this, "تم النسخ", Toast.LENGTH_SHORT).show()
-                    }
-                    2 -> {
-                        store.deleteMessage(msg.msgUid)
-                        renderMessages()
-                    }
+        val starLabel = if (BackupManager.isStarred(this, msg.msgUid)) "إزالة النجمة" else "تمييز بنجمة ⭐"
+        val actions = arrayOf("رد ↩", starLabel, "تثبيت بأعلى المحادثة 📌", "نسخ 📋", "حذف 🗑")
+        AlertDialog.Builder(this).setItems(actions) { _, which ->
+            when (which) {
+                0 -> {
+                    replyToUid = msg.msgUid
+                    replyPreview = if (msg.msgType == "voice") "🎤 رسالة صوتية" else msg.text.take(40)
+                    replyTextView.text = "رد على: $replyPreview"
+                    replyBar.visibility = View.VISIBLE
                 }
+                1 -> { BackupManager.toggleStar(this, msg.msgUid); renderMessages() }
+                2 -> { BackupManager.setPinnedText(this, roomId, msg.text); updatePinnedBar() }
+                3 -> {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("chat", msg.text))
+                    Toast.makeText(this, "تم النسخ", Toast.LENGTH_SHORT).show()
+                }
+                4 -> { store.deleteMessage(msg.msgUid); renderMessages() }
             }
-            .show()
+        }.show()
     }
 
-    private fun startCallInvite(isVideo: Boolean) {
-        network.sendCallInvite(roomId, isVideo, encKey)
-        val kind = if (isVideo) "الفيديو" else "الصوتية"
-        Toast.makeText(this, "تم إرسال إشارة مكالمة $kind — سيتم ربط شاشة WebRTC بالخطوة القادمة", Toast.LENGTH_LONG).show()
+    private fun showQuickToolsDialog() {
+        val items = BackupManager.getQuickReplies() + arrayOf("😊😀 😂 ❤️ 🔥 👍 🙏 ⚡")
+        AlertDialog.Builder(this).setTitle("ردود سريعة وإيموجي").setItems(items) { _, i ->
+            if (i < BackupManager.getQuickReplies().size) sendTextMessage(items[i])
+            else messageInput.append("🔥")
+        }.show()
     }
 
-    private fun showEmojiPicker() {
-        val emojis = arrayOf("😀", "😂", "❤️", "👍", "🔥", "🙏", "😍", "🎉", "🤝", "⚡")
-        AlertDialog.Builder(this)
-            .setTitle("إيموجي سريع")
-            .setItems(emojis) { _, i -> messageInput.append(emojis[i]) }
-            .show()
+    private fun startCall(isVideo: Boolean) {
+        val code = network.sendCallInvite(roomId, isVideo, encKey)
+        openCallScreen(code, isVideo, roomTitle)
+    }
+
+    private fun openCallScreen(callCode: String, isVideo: Boolean, title: String) {
+        startActivity(Intent(this, CallActivity::class.java).apply {
+            putExtra("call_code", callCode)
+            putExtra("is_video", isVideo)
+            putExtra("caller_name", title)
+        })
     }
 
     private fun showMenuDialog() {
-        val opts = arrayOf("بحث داخل المحادثة", "تعديل مفتاح التشفير 🔒", "مسح الرسائل")
-        AlertDialog.Builder(this)
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> {
-                        val input = EditText(this).apply { setText(searchFilter) }
-                        AlertDialog.Builder(this).setTitle("بحث").setView(input)
-                            .setPositiveButton("بحث") { _, _ ->
-                                searchFilter = input.text.toString().trim()
-                                renderMessages()
-                            }
-                            .setNeutralButton("الكل") { _, _ ->
-                                searchFilter = ""
-                                renderMessages()
-                            }.show()
-                    }
-                    1 -> {
-                        val input = EditText(this).apply { setText(encKey); hint = "مفتاح سري مشترك" }
-                        AlertDialog.Builder(this).setTitle("مفتاح التشفير").setView(input)
-                            .setPositiveButton("حفظ") { _, _ ->
-                                encKey = input.text.toString().trim()
-                                store.upsertRoom(roomId, roomTitle, encKey)
-                                network.updateRoomKey(roomId, encKey)
-                                updateSubtitle()
-                            }.show()
-                    }
-                    2 -> {
-                        store.clearRoomMessages(roomId)
-                        renderMessages()
-                    }
+        val opts = arrayOf("بحث بالرسائل", "الرسائل المؤقتة (تدمير ذاتي)", "تعديل مفتاح التشفير 🔒", "مسح الرسائل")
+        AlertDialog.Builder(this).setItems(opts) { _, which ->
+            when (which) {
+                0 -> {
+                    val input = EditText(this).apply { setText(searchFilter) }
+                    AlertDialog.Builder(this).setTitle("بحث").setView(input)
+                        .setPositiveButton("بحث") { _, _ -> searchFilter = input.text.toString().trim(); renderMessages() }
+                        .setNeutralButton("الكل") { _, _ -> searchFilter = ""; renderMessages() }.show()
                 }
-            }.show()
+                1 -> {
+                    val labels = arrayOf("معطّل", "بعد ساعة", "بعد 24 ساعة", "بعد أسبوع")
+                    val values = longArrayOf(0L, 3600L, 86400L, 604800L)
+                    AlertDialog.Builder(this).setTitle("الرسائل المؤقتة").setItems(labels) { _, i ->
+                        BackupManager.setDisappearSeconds(this, roomId, values[i])
+                        BackupManager.purgeExpiredMessages(this, store, roomId)
+                        renderMessages()
+                    }.show()
+                }
+                2 -> {
+                    val input = EditText(this).apply { setText(encKey); hint = "مفتاح سري مشترك" }
+                    AlertDialog.Builder(this).setTitle("مفتاح التشفير").setView(input)
+                        .setPositiveButton("حفظ") { _, _ ->
+                            encKey = input.text.toString().trim()
+                            store.upsertRoom(roomId, roomTitle, encKey)
+                            network.updateRoomKey(roomId, encKey)
+                            updateSubtitle()
+                        }.show()
+                }
+                3 -> { store.clearRoomMessages(roomId); renderMessages() }
+            }
+        }.show()
+    }
+
+    private fun updatePinnedBar() {
+        val p = BackupManager.getPinnedText(this, roomId)
+        if (p.isBlank()) pinnedBar.visibility = View.GONE
+        else { pinnedBar.visibility = View.VISIBLE; pinnedBar.text = "📌 مثبتة: $p  (اضغط لإلغاء)" }
     }
 
     private fun updateSubtitle(connected: Boolean = true) {
-        val enc = if (encKey.isNotBlank()) "🔒 مشفّرة AES-256" else "بدون مفتاح سري"
-        val st = if (connected) "متصل" else "جاري الاتصال..."
-        subtitleView.text = "$st • $enc"
+        val enc = if (encKey.isNotBlank()) "🔒 AES-256" else "بدون مفتاح"
+        subtitleView.text = "${if (connected) "متصل" else "جاري الاتصال..."} • $enc"
     }
 
-    private fun clearReply() {
-        replyToUid = ""
-        replyPreview = ""
-        replyBar.visibility = View.GONE
-    }
-
-    private fun scrollToBottom() {
-        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
-    }
+    private fun clearReply() { replyToUid = ""; replyPreview = ""; replyBar.visibility = View.GONE }
 
     private fun iconBtn(label: String, onClick: () -> Unit) = Button(this).apply {
-        text = label
-        textSize = 15f
-        setTextColor(Color.WHITE)
+        text = label; textSize = 14f; setTextColor(Color.WHITE)
         background = roundedBg("#254252", 14f)
-        layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(4) }
+        layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(3) }
         setOnClickListener { onClick() }
     }
 
