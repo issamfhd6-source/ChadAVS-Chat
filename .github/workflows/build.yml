@@ -29,7 +29,6 @@ jobs:
           if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
             yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           fi
-
       - name: Prepare Signing Keystore (if configured)
         id: signing
         env:
@@ -39,15 +38,16 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             KS="${{ runner.temp }}/release.keystore"
-            printf '%s' "$KEYSTORE_BASE64" \vert{} tr -d '\r\n\t ' \vert{} base64 --decode > "$KS"
+            python3 -c 'import base64,os; s="".join(os.environ["KEYSTORE_BASE64"].split()); d=base64.b64decode(s); d=base64.b64decode(d) if d[:1]==b"M" else d; open(os.environ["RUNNER_TEMP"]+"/release.keystore","wb").write(d); print("Size:",len(d),"First:",d[0])'
+            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS"
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+          
 
-            # إذا كان أول بايت هو M (77) يعني النص مرمّز Base64 مرتين، منفكّه مرة تانية تلقائياً
-            FIRST_BYTE=$(od -An -t u1 -N1 "$KS" | tr -d ' ')
-            if [ "$FIRST_BYTE" = "77" ]; then
-              cp "$KS" "${KS}.b64"
-              tr -d '\r\n\t ' < "${KS}.b64" \vert{} base64 --decode > "$KS"
-              rm -f "${KS}.b64"
-            fi
+            
 
             echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
             echo "mode=release" >> "$GITHUB_OUTPUT"
