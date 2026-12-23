@@ -1,0 +1,40 @@
+name: Generate Release Keystore
+
+on:
+  workflow_dispatch:
+    inputs:
+      store_password:
+        description: 'كلمة مرور المفتاح (6 أحرف أو أكثر)'
+        required: true
+        type: string
+      owner_name:
+        description: 'اسمك أو اسم المؤسسة'
+        required: false
+        default: 'CHAD A.V.S'
+        type: string
+
+jobs:
+  keygen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate Keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore chadavs-release.keystore \
+            -alias chadavs \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "${{ inputs.store_password }}" \
+            -keypass "${{ inputs.store_password }}" \
+            -dname "CN=${{ inputs.owner_name }}, O=CHAD A.V.S, C=SY"
+
+          base64 -w 0 chadavs-release.keystore > KEYSTORE_BASE64.txt
+
+      - name: Upload Keystore Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: My-Signing-Keystore
+          path: |
+            chadavs-release.keystore
+            KEYSTORE_BASE64.txt
+          retention-days: 1
+          
