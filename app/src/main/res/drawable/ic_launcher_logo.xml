@@ -1,0 +1,50 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- درع سداسي حاد بحواف شفافة تماماً حوله -->
+    <path
+        android:pathData="M54,8 L90,28 L90,68 L54,96 L18,68 L18,28 Z"
+        android:strokeWidth="4.5"
+        android:strokeColor="#00E5B4"
+        android:fillColor="#0B1B24" />
+
+    <!-- إطار داخلي مضيء خفيف -->
+    <path
+        android:pathData="M54,17 L82,33 L82,63 L54,86 L26,63 L26,33 Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#1FBFA3"
+        android:fillColor="#00000000" />
+
+    <!-- حرف C -->
+    <path
+        android:pathData="M43,40 C37,40 33,45 33,51 C33,57 37,62 43,62 C46,62 48,60 49.5,58"
+        android:strokeWidth="4.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- رمز A/V عصري مدمج -->
+    <path
+        android:pathData="M54,62 L63,40 L72,62"
+        android:strokeWidth="4.2"
+        android:strokeColor="#00E5B4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+
+    <!-- خط الاتصال المضيء -->
+    <path
+        android:pathData="M57,54 L69,54"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- نقطة الإشارة -->
+    <path
+        android:pathData="M54,28 m-3.5,0 a3.5,3.5 0,1 1,7 0 a3.5,3.5 0,1 1,-7 0"
+        android:fillColor="#00E5B4" />
+</vector>
