@@ -477,4 +477,131 @@ class ChatActivity : Activity() {
             replyToUid = replyToUid, replyPreview = replyPreview
         )
         messageInput.setText(""); clearReply()
-        store.saveMessage(msg, 
+        store.saveMessage(msg, incrementUnread = false); renderMessages()
+        network.sendChatMessage(msg, encKey) { ok ->
+            if (!ok) runOnUiThread { Toast.makeText(this, "محفوظة — تحقق من الإنترنت", Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    private fun sendMediaMessage(type: String, label: String, base64: String) {
+        val msg = ChatMessage(
+            msgUid = UUID.randomUUID().toString(), roomId = roomId, senderId = myId,
+            senderName = myName, text = label, msgType = type, isMine = true,
+            timestamp = System.currentTimeMillis(), status = 1, mediaBase64 = base64
+        )
+        store.saveMessage(msg, incrementUnread = false); renderMessages()
+        network.sendChatMessage(msg, encKey) { ok ->
+            if (!ok) runOnUiThread {
+                Toast.makeText(this, "تعذر الإرسال عبر السيرفر المجاني (ربما الحجم كبير)", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun toggleVoiceRecording() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101); return
+        }
+        if (!voiceRecorder.isRecording) {
+            if (voiceRecorder.startRecording()) {
+                attachBtn.text = "⏹"
+                Toast.makeText(this, "جاري التسجيل... اضغط ⏹ للإرسال", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            attachBtn.text = "📎"
+            val encoded = voiceRecorder.stopAndEncodeBase64() ?: return
+            sendMediaMessage("voice", "رسالة صوتية", encoded)
+        }
+    }
+
+    private fun showMessageActions(msg: ChatMessage) {
+        val starLabel = if (BackupManager.isStarred(this, msg.msgUid)) "إزالة النجمة" else "تمييز بنجمة ⭐"
+        AlertDialog.Builder(this).setItems(arrayOf("رد ↩", starLabel, "تثبيت 📌", "نسخ 📋", "حذف 🗑")) { _, w ->
+            when (w) {
+                0 -> {
+                    replyToUid = msg.msgUid
+                    replyPreview = msg.text.take(40)
+                    replyTextView.text = "رد على: $replyPreview"
+                    replyBar.visibility = View.VISIBLE
+                }
+                1 -> { BackupManager.toggleStar(this, msg.msgUid); renderMessages() }
+                2 -> { BackupManager.setPinnedText(this, roomId, msg.text); updatePinnedBar() }
+                3 -> {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("chat", msg.text))
+                }
+                4 -> { store.deleteMessage(msg.msgUid); renderMessages() }
+            }
+        }.show()
+    }
+
+    private fun startCall(isVideo: Boolean) =
+        openCallScreen(network.sendCallInvite(roomId, isVideo, encKey), isVideo, roomTitle)
+
+    private fun openCallScreen(callCode: String, isVideo: Boolean, title: String) {
+        startActivity(Intent(this, CallActivity::class.java).apply {
+            putExtra("call_code", callCode)
+            putExtra("is_video", isVideo)
+            putExtra("caller_name", title)
+        })
+    }
+
+    private fun showMenuDialog() {
+        val opts = arrayOf("بحث بالرسائل", "الرسائل المؤقتة", "مفتاح التشفير 🔒", "مسح الرسائل")
+        AlertDialog.Builder(this).setItems(opts) { _, w ->
+            when (w) {
+                0 -> {
+                    val input = EditText(this).apply { setText(searchFilter) }
+                    AlertDialog.Builder(this).setTitle("بحث").setView(input)
+                        .setPositiveButton("بحث") { _, _ -> searchFilter = input.text.toString().trim(); renderMessages() }
+                        .setNeutralButton("الكل") { _, _ -> searchFilter = ""; renderMessages() }.show()
+                }
+                1 -> {
+                    val labels = arrayOf("معطّل", "ساعة", "24 ساعة", "أسبوع")
+                    val values = longArrayOf(0L, 3600L, 86400L, 604800L)
+                    AlertDialog.Builder(this).setTitle("الرسائل المؤقتة").setItems(labels) { _, i ->
+                        BackupManager.setDisappearSeconds(this, roomId, values[i])
+                        BackupManager.purgeExpiredMessages(this, store, roomId); renderMessages()
+                    }.show()
+                }
+                2 -> {
+                    val input = EditText(this).apply { setText(encKey) }
+                    AlertDialog.Builder(this).setTitle("مفتاح التشفير").setView(input)
+                        .setPositiveButton("حفظ") { _, _ ->
+                            encKey = input.text.toString().trim()
+                            store.upsertRoom(roomId, roomTitle, encKey)
+                            network.updateRoomKey(roomId, encKey); updateSubtitle()
+                        }.show()
+                }
+                3 -> { store.clearRoomMessages(roomId); renderMessages() }
+            }
+        }.show()
+    }
+
+    private fun updatePinnedBar() {
+        val p = BackupManager.getPinnedText(this, roomId)
+        if (p.isBlank()) pinnedBar.visibility = View.GONE
+        else { pinnedBar.visibility = View.VISIBLE; pinnedBar.text = "📌 مثبتة: $p (اضغط لإلغاء)" }
+    }
+
+    private fun updateSubtitle(connected: Boolean = true) {
+        val enc = if (encKey.isNotBlank()) "🔒 AES-256" else "بدون مفتاح"
+        subtitleView.text = "${if (connected) "متصل" else "جاري الاتصال..."} • $enc"
+    }
+
+    private fun clearReply() { replyToUid = ""; replyPreview = ""; replyBar.visibility = View.GONE }
+    private fun dp(v: Int): Int = UiStyle.dp(this, v)
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (activeRoomId == roomId) activeRoomId = null
+        voiceRecorder.cancelRecording(); voiceRecorder.stopPlayback()
+        network.stopAll(); store.close()
+    }
+
+    companion object {
+        @Volatile
+        var activeRoomId: String? = null
+        private const val REQ_IMAGE = 301
+        private const val REQ_FILE = 302
+    }
+}
