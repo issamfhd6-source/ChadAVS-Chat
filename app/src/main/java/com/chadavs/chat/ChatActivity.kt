@@ -367,6 +367,88 @@ class ChatActivity : Activity() {
                         maxWidth = (resources.displayMetrics.widthPixels * 0.65).toInt()
                         maxHeight = dp(240)
                         setOnClickListener {
+    private fun buildMessageRow(msg: ChatMessage): View {
+        val fontSize = UiStyle.getFontSize(this)
+        val sideGap = dp(72) // مسافة فارغة من الجهة المقابلة لصنع شكل الدرج (أخذ ورد)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (msg.isMine) Gravity.START else Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(
+                    if (msg.isMine) 0 else sideGap,
+                    dp(5),
+                    if (msg.isMine) sideGap else 0,
+                    dp(5)
+                )
+            }
+        }
+
+        // خط عمودي رفيع على طرف المرسل ليظهر تسلسل الأخذ والرد بوضوح
+        val rowInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val accentBar = View(this).apply {
+            setBackgroundColor(Color.parseColor(if (msg.isMine) "#00F5C4" else "#54A0FF"))
+            layoutParams = LinearLayout.LayoutParams(dp(3), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                if (msg.isMine) marginEnd = dp(8) else marginStart = dp(8)
+            }
+        }
+
+        val holder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiStyle.chatBubble(this@ChatActivity, msg.isMine, isDark)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            setOnLongClickListener { showMessageActions(msg); true }
+        }
+
+        if (!msg.isMine) {
+            holder.addView(TextView(this).apply {
+                text = msg.senderName
+                setTextColor(Color.parseColor("#54A0FF"))
+                textSize = (fontSize - 3.5f).coerceAtLeast(11f)
+                typeface = Typeface.DEFAULT_BOLD
+                setShadowLayer(4f, 0f, 1f, Color.BLACK)
+            })
+        }
+
+        if (msg.replyPreview.isNotBlank()) {
+            holder.addView(TextView(this).apply {
+                text = "│ ${msg.replyPreview}"
+                setTextColor(Color.parseColor("#00F5C4"))
+                textSize = (fontSize - 3.5f).coerceAtLeast(11f)
+                setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                maxLines = 1
+            })
+        }
+
+        when {
+            msg.msgType == "voice" && msg.mediaBase64.isNotEmpty() -> {
+                holder.addView(TextView(this).apply {
+                    text = "▷ تشغيل مقطع صوتي"
+                    textSize = (fontSize - 1f).coerceAtLeast(13f)
+                    setTextColor(Color.parseColor("#00F5C4"))
+                    setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                    setOnClickListener {
+                        text = "⏸ جاري التشغيل..."
+                        voiceRecorder.playBase64(msg.mediaBase64) {
+                            runOnUiThread { text = "▷ تشغيل مقطع صوتي" }
+                        }
+                    }
+                })
+            }
+            msg.msgType == "image" && msg.mediaBase64.isNotEmpty() -> {
+                try {
+                    val bytes = Base64.decode(msg.mediaBase64, Base64.NO_WRAP)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    holder.addView(ImageView(this).apply {
+                        setImageBitmap(bmp); adjustViewBounds = true
+                        maxWidth = (resources.displayMetrics.widthPixels * 0.60).toInt()
+                        maxHeight = dp(240)
+                        setOnClickListener {
                             val full = ImageView(this@ChatActivity).apply {
                                 setImageBitmap(bmp); adjustViewBounds = true; setPadding(dp(8), dp(8), dp(8), dp(8))
                             }
@@ -376,9 +458,7 @@ class ChatActivity : Activity() {
                 } catch (_: Exception) {}
                 if (msg.text.isNotBlank() && msg.text != "صورة") holder.addView(messageTextView(msg.text, msg.isMine, fontSize))
             }
-            msg.msgType == "file" -> {
-                holder.addView(messageTextView("ملف: ${msg.text}", msg.isMine, fontSize))
-            }
+            msg.msgType == "file" -> holder.addView(messageTextView("ملف: ${msg.text}", msg.isMine, fontSize))
             else -> holder.addView(messageTextView(msg.text, msg.isMine, fontSize))
         }
 
@@ -391,12 +471,16 @@ class ChatActivity : Activity() {
                 else Color.parseColor(if (isDark) "#B6CED8" else "#2E434D")
             )
             textSize = 10f
-            gravity = Gravity.END
+            gravity = if (msg.isMine) Gravity.START else Gravity.END
             setShadowLayer(3f, 0f, 1f, if (isDark) Color.BLACK else Color.WHITE)
         })
 
-        row.addView(holder)
+        if (msg.isMine) { rowInner.addView(accentBar); rowInner.addView(holder) }
+        else { rowInner.addView(holder); rowInner.addView(accentBar) }
+        row.addView(rowInner)
         return row
+    }
+    
     }
 
     private fun messageTextView(content: String, isMine: Boolean, fontSize: Float) = TextView(this).apply {
