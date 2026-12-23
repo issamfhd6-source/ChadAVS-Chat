@@ -29,6 +29,7 @@ jobs:
           if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
             yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           fi
+
       - name: Prepare Signing Keystore (if configured)
         id: signing
         env:
@@ -41,18 +42,6 @@ jobs:
             python3 -c 'import base64,os; s="".join(os.environ["KEYSTORE_BASE64"].split()); d=base64.b64decode(s); d=base64.b64decode(d) if d[:1]==b"M" else d; open(os.environ["RUNNER_TEMP"]+"/release.keystore","wb").write(d); print("Size:",len(d),"First:",d[0])'
             echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
             echo "mode=release" >> "$GITHUB_OUTPUT"
-            keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS"
-          else
-            echo "mode=debug" >> "$GITHUB_OUTPUT"
-          fi
-          
-
-            
-
-            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
-            echo "mode=release" >> "$GITHUB_OUTPUT"
-            echo "Keystore size: $(wc -c < "$KS") bytes"
-            echo "Keystore first byte: $(od -An -t u1 -N1 "$KS" | tr -d ' ')"
             keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS"
           else
             echo "mode=debug" >> "$GITHUB_OUTPUT"
@@ -79,7 +68,7 @@ jobs:
         run: |
           REPORT="BUILD_ERROR_REPORT.txt"
           echo "=== تقرير بناء تطبيق CHAD A.V.S Chat ===" > "$REPORT"
-          echo "التاريخ: $(date -u '+\%Y-\%m-\%d \%H:\%M:\%S UTC')" >> "$REPORT"
+          echo "التاريخ: $(date -u)" >> "$REPORT"
           echo "وضع البناء: ${{ steps.signing.outputs.mode }}" >> "$REPORT"
           echo "النتيجة: ${{ steps.build_apk.outcome }}" >> "$REPORT"
           echo "" >> "$REPORT"
