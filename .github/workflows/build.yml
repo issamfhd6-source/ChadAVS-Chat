@@ -34,11 +34,26 @@ jobs:
         id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" \vert{} base64 --decode > "${{ runner.temp }}/release.keystore"
-            echo "KEYSTORE_PATH=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+            KS="${{ runner.temp }}/release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" \vert{} tr -d '\r\n\t ' \vert{} base64 --decode > "$KS"
+
+            # إذا كان أول بايت هو M (77) يعني النص مرمّز Base64 مرتين، منفكّه مرة تانية تلقائياً
+            FIRST_BYTE=$(od -An -t u1 -N1 "$KS" | tr -d ' ')
+            if [ "$FIRST_BYTE" = "77" ]; then
+              cp "$KS" "${KS}.b64"
+              tr -d '\r\n\t ' < "${KS}.b64" \vert{} base64 --decode > "$KS"
+              rm -f "${KS}.b64"
+            fi
+
+            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
             echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Keystore size: $(wc -c < "$KS") bytes"
+            echo "Keystore first byte: $(od -An -t u1 -N1 "$KS" | tr -d ' ')"
+            keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS"
           else
             echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
@@ -79,7 +94,7 @@ jobs:
               echo "--- آخر 40 سطر من السجل ---" >> "$REPORT"
               tail -n 40 build_full.log >> "$REPORT" || true
             else
-              echo "لم يتم إنشاء سجل البناء (ربما فشل البناء قبل بدء Gradle)." >> "$REPORT"
+              echo "لم يتم إنشاء سجل البناء (تحقق من خطوة Prepare Signing Keystore)." >> "$REPORT"
             fi
           fi
 
