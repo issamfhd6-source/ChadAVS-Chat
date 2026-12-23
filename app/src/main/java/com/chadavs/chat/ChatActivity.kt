@@ -411,7 +411,149 @@ class ChatActivity : Activity() {
         val emojis = arrayOf(
             "😀","😂","😍","🥰","😎","🤩","😢","😭","😡","🤔","🤗","🙏",
             "👍","👎","👏","🤝","💪","🔥","❤️","💚","💙","💔","⭐","✨",
-            "🎉","🥳","🌹","☕","📱","🔒","🎤","📞","🎥","✅","❌","⚡"
+            "🎉","🥳","🌹","☕","📱","🔒","🎤","📞","🎥","✅","❌","⚡",
+            "😉","😅","🌙","😁","💰","🧉","😚","😊","🥱","😱","☹️","🥶",
+            "🤕","🤒","🤧","🤠","😵‍💫","🌞","❤️‍🩹","💞","💋","❤️‍🔥","👁️","👀",
+            "🎉","🥳","🥀","💊","💉","⚰️","🔑","💣","🚬","🎵","🇸🇾","😬"
         )
         val grid = GridLayout(this).apply { columnCount = 6; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        val dialog = AlertDialog.Builder(this).setTitle("الإ
+        val dialog = AlertDialog.Builder(this).setTitle("الإيموجي").setView(grid).create()
+        emojis.forEach { e ->
+            grid.addView(TextView(this).apply {
+                text = e; textSize = 24f; gravity = Gravity.CENTER; setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { messageInput.append(e); dialog.dismiss() }
+            })
+        }
+        dialog.show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        try {
+            if (requestCode == REQ_IMAGE) {
+                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return
+                val ratio = minOf(1f, 340f / maxOf(bmp.width, bmp.height))
+                val scaled = Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt(), (bmp.height * ratio).toInt(), true)
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                stagePending("image", "صورة", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP), "صورة جاهزة للإرسال — اضغط ↑")
+            } else if (requestCode == REQ_FILE) {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+                if (bytes.size > 120_000) { Toast.makeText(this, "الملف كبير (الحد 120KB)", Toast.LENGTH_SHORT).show(); return }
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
+                stagePending("file", name, Base64.encodeToString(bytes, Base64.NO_WRAP), "ملف جاهز: $name — اضغط ↑")
+            }
+        } catch (e: Exception) { ErrorLogger.logError("AttachResult", e) }
+    }
+
+    private fun toggleVoiceRecording() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101); return
+        }
+        if (!voiceRecorder.isRecording) {
+            if (voiceRecorder.startRecording()) {
+                attachBtn.text = "■"
+                Toast.makeText(this, "جاري التسجيل... اضغط ■ لتجهيز المقطع", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            attachBtn.text = "⊕"
+            val encoded = voiceRecorder.stopAndEncodeBase64() ?: return
+            stagePending("voice", "رسالة صوتية", encoded, "مقطع صوتي جاهز — اضغط ↑ للإرسال")
+        }
+    }
+
+    private fun stagePending(type: String, label: String, base64: String, preview: String) {
+        pendingType = type; pendingLabel = label; pendingBase64 = base64
+        pendingTextView.text = preview; pendingBar.visibility = View.VISIBLE
+    }
+
+    private fun clearPending() {
+        pendingType = ""; pendingLabel = ""; pendingBase64 = ""; pendingBar.visibility = View.GONE
+    }
+
+    private fun showMessageActions(msg: ChatMessage) {
+        val starLabel = if (BackupManager.isStarred(this, msg.msgUid)) "إزالة النجمة" else "تمييز بنجمة ★"
+        AlertDialog.Builder(this).setItems(arrayOf("رد ↩", starLabel, "تثبيت", "نسخ", "حذف")) { _, w ->
+            when (w) {
+                0 -> {
+                    replyToUid = msg.msgUid; replyPreview = msg.text.take(40)
+                    replyTextView.text = "رد على: $replyPreview"; replyBar.visibility = View.VISIBLE
+                }
+                1 -> { BackupManager.toggleStar(this, msg.msgUid); renderMessages(false) }
+                2 -> { BackupManager.setPinnedText(this, roomId, msg.text); updatePinnedBar() }
+                3 -> (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("chat", msg.text))
+                4 -> { store.deleteMessage(msg.msgUid); renderMessages(false) }
+            }
+        }.show()
+    }
+
+    private fun startCall(isVideo: Boolean) =
+        openCallScreen(network.sendCallInvite(roomId, isVideo, encKey), isVideo, roomTitle)
+
+    private fun openCallScreen(callCode: String, isVideo: Boolean, title: String) {
+        startActivity(Intent(this, CallActivity::class.java).apply {
+            putExtra("call_code", callCode); putExtra("is_video", isVideo); putExtra("caller_name", title)
+        })
+    }
+
+    private fun showMenuDialog() {
+        AlertDialog.Builder(this).setItems(arrayOf("بحث بالرسائل", "الرسائل المؤقتة", "مفتاح التشفير", "مسح الرسائل")) { _, w ->
+            when (w) {
+                0 -> {
+                    val input = EditText(this).apply { setText(searchFilter) }
+                    AlertDialog.Builder(this).setTitle("بحث").setView(input)
+                        .setPositiveButton("بحث") { _, _ -> searchFilter = input.text.toString().trim(); renderMessages(false) }
+                        .setNeutralButton("الكل") { _, _ -> searchFilter = ""; renderMessages(false) }.show()
+                }
+                1 -> {
+                    val labels = arrayOf("معطّل", "ساعة", "24 ساعة", "أسبوع")
+                    val values = longArrayOf(0L, 3600L, 86400L, 604800L)
+                    AlertDialog.Builder(this).setTitle("الرسائل المؤقتة").setItems(labels) { _, i ->
+                        BackupManager.setDisappearSeconds(this, roomId, values[i])
+                        BackupManager.purgeExpiredMessages(this, store, roomId); renderMessages(false)
+                    }.show()
+                }
+                2 -> {
+                    val input = EditText(this).apply { setText(encKey) }
+                    AlertDialog.Builder(this).setTitle("مفتاح التشفير").setView(input)
+                        .setPositiveButton("حفظ") { _, _ ->
+                            encKey = input.text.toString().trim()
+                            store.upsertRoom(roomId, roomTitle, encKey)
+                            network.updateRoomKey(roomId, encKey); updateSubtitle()
+                        }.show()
+                }
+                3 -> { store.clearRoomMessages(roomId); renderMessages(false) }
+            }
+        }.show()
+    }
+
+    private fun updatePinnedBar() {
+        val p = BackupManager.getPinnedText(this, roomId)
+        if (p.isBlank()) pinnedBar.visibility = View.GONE
+        else { pinnedBar.visibility = View.VISIBLE; pinnedBar.text = "مثبتة: $p (اضغط لإلغاء)" }
+    }
+
+    private fun updateSubtitle(connected: Boolean = true) {
+        subtitleView.text = "${if (connected) "متصل" else "جاري الاتصال..."} • ${if (encKey.isNotBlank()) "AES-256" else "بدون مفتاح"}"
+    }
+
+    private fun clearReply() { replyToUid = ""; replyPreview = ""; replyBar.visibility = View.GONE }
+    private fun dp(v: Int): Int = UiStyle.dp(this, v)
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (activeRoomId == roomId) activeRoomId = null
+        voiceRecorder.cancelRecording(); voiceRecorder.stopPlayback()
+        network.stopAll(); store.close()
+    }
+
+    companion object {
+        @Volatile var activeRoomId: String? = null
+        private const val REQ_IMAGE = 301
+        private const val REQ_FILE = 302
+    }
+}
