@@ -62,7 +62,7 @@ class NetworkManager(
                 val url = URL("$serverBase/$topic/sse?since=10m")
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 10000
-                    readTimeout = 0 // اتصال بث مستمر SSE
+                    readTimeout = 0
                     requestMethod = "GET"
                     setRequestProperty("Accept", "text/event-stream")
                 }
@@ -76,8 +76,7 @@ class NetworkManager(
                         while (running.get()) {
                             line = reader.readLine() ?: break
                             if (line.startsWith("data:")) {
-                                val data = line.removePrefix("data:").trim()
-                                handleSseEnvelope(roomId, data)
+                                handleSseEnvelope(roomId, line.removePrefix("data:").trim())
                             }
                         }
                     }
@@ -111,23 +110,22 @@ class NetworkManager(
             if (decryptedJson.startsWith("🔒")) return
 
             val obj = JSONObject(decryptedJson)
-            val senderId = obj.optString("senderId")
-            if (senderId == myId) return
+            if (obj.optString("senderId") == myId) return
 
+            val now = System.currentTimeMillis()
             val packetType = obj.optString("packet", "chat")
             when (packetType) {
                 "chat" -> {
                     val msgUid = obj.optString("msgUid")
-                    val senderName = obj.optString("senderName", "مستخدم")
                     val msg = ChatMessage(
                         msgUid = msgUid,
                         roomId = roomId,
-                        senderId = senderId,
-                        senderName = senderName,
+                        senderId = obj.optString("senderId"),
+                        senderName = obj.optString("senderName", "مستخدم"),
                         text = obj.optString("text", ""),
                         msgType = obj.optString("msgType", "text"),
                         isMine = false,
-                        timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
+                        timestamp = obj.optLong("timestamp", now),
                         status = 2,
                         replyToUid = obj.optString("replyToUid", ""),
                         replyPreview = obj.optString("replyPreview", ""),
@@ -138,20 +136,28 @@ class NetworkManager(
                 }
                 "ack" -> {
                     val targetUid = obj.optString("msgUid")
-                    val status = obj.optInt("status", 2)
-                    if (targetUid.isNotEmpty()) onStatusUpdate(targetUid, status)
+                    if (targetUid.isNotEmpty()) onStatusUpdate(targetUid, obj.optInt("status", 2))
                 }
                 "typing" -> {
-                    onTyping(roomId, obj.optString("senderName", ""))
+                    val ts = obj.optLong("timestamp", 0L)
+                    if (ts == 0L || now - ts < 10_000L) {
+                        onTyping(roomId, obj.optString("senderName", ""))
+                    }
                 }
                 "call" -> {
-                    val isVideo = obj.optBoolean("isVideo", false)
-                    val callCode = obj.optString("callCode", topicHash(roomId))
-                    onCallInvite(roomId, obj.optString("senderName", "مستخدم"), isVideo, callCode)
+                    val ts = obj.optLong("timestamp", 0L)
+                    // تجاهل أي دعوة مكالمة قديمة أقدم من 25 ثانية لمنع التكرار الوهمي
+                    if (ts > 0L && now - ts < 25_000L) {
+                        onCallInvite(
+                            roomId,
+                            obj.optString("senderName", "مستخدم"),
+                            obj.optBoolean("isVideo", false),
+                            obj.optString("callCode", topicHash(roomId).take(12))
+                        )
+                    }
                 }
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     fun sendChatMessage(msg: ChatMessage, encKey: String, onDone: (Boolean) -> Unit = {}) {
@@ -168,8 +174,7 @@ class NetworkManager(
                 put("replyPreview", msg.replyPreview)
                 if (msg.mediaBase64.isNotEmpty()) put("mediaBase64", msg.mediaBase64)
             }
-            val ok = postEncrypted(context, msg.roomId, obj.toString(), encKey)
-            onDone(ok)
+            onDone(postEncrypted(context, msg.roomId, obj.toString(), encKey))
         }
     }
 
@@ -191,13 +196,14 @@ class NetworkManager(
                 put("packet", "typing")
                 put("senderId", myId)
                 put("senderName", myName)
+                put("timestamp", System.currentTimeMillis())
             }
             postEncrypted(context, roomId, obj.toString(), encKey)
         }
     }
 
     fun sendCallInvite(roomId: String, isVideo: Boolean, encKey: String): String {
-        val callCode = "CHADAVS-${topicHash(roomId).take(12)}"
+        val callCode = "CHADAVS${topicHash(roomId).take(12)}"
         executor.execute {
             val obj = JSONObject().apply {
                 put("packet", "call")
@@ -205,6 +211,7 @@ class NetworkManager(
                 put("senderName", myName)
                 put("isVideo", isVideo)
                 put("callCode", callCode)
+                put("timestamp", System.currentTimeMillis())
             }
             postEncrypted(context, roomId, obj.toString(), encKey)
         }
@@ -222,18 +229,13 @@ class NetworkManager(
 
         fun topicHash(roomId: String): String {
             val md = MessageDigest.getInstance("SHA-256")
-            val digest = md.digest("CHADAVS_ROOM::$roomId".toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }
+            return md.digest("CHADAVS_ROOM::$roomId".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
         }
 
         fun buildTopicName(roomId: String): String = "chadavs_${topicHash(roomId).take(20)}"
 
-        private fun postEncrypted(
-            context: Context,
-            roomId: String,
-            plainJson: String,
-            encKey: String
-        ): Boolean {
+        private fun postEncrypted(context: Context, roomId: String, plainJson: String, encKey: String): Boolean {
             return try {
                 val payload = CryptoHelper.encrypt(plainJson, encKey)
                 val url = URL("${getServerBase(context)}/${buildTopicName(roomId)}")
