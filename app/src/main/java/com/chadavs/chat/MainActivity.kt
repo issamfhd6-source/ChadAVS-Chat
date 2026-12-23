@@ -451,5 +451,65 @@ class MainActivity : Activity() {
         }.show()
     }
 
-    private fun showIncomingCallDialog(caller: String, isVideo: Boolean, callCode: String) {
-        AlertDialog.Bui
+     private fun showIncomingCallDialog(caller: String, isVideo: Boolean, callCode: String) {
+        AlertDialog.Builder(this)
+            .setTitle("مكالمة ${if (isVideo) "فيديو 🎥" else "صوتية 📞"} واردة")
+            .setMessage("من: $caller")
+            .setPositiveButton("رد") { _, _ ->
+                startActivity(Intent(this, CallActivity::class.java).apply {
+                    putExtra("call_code", callCode)
+                    putExtra("is_video", isVideo)
+                    putExtra("caller_name", caller)
+                })
+            }
+            .setNegativeButton("رفض", null).show()
+    }
+
+    private fun showAddRoomDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+        val nameIn = EditText(this).apply { hint = "اسم الشخص أو المحادثة" }
+        val codeIn = EditText(this).apply { hint = "رمز الغرفة الفريد (مشترك بينكما فقط)" }
+        val keyIn = EditText(this).apply { hint = "مفتاح التشفير السري (اختياري AES-256)" }
+        layout.addView(nameIn); layout.addView(codeIn); layout.addView(keyIn)
+
+        AlertDialog.Builder(this).setTitle("محادثة جديدة (شخصية أو مجموعة)").setView(layout)
+            .setPositiveButton("فتح") { _, _ ->
+                val code = codeIn.text.toString().trim()
+                if (code.isEmpty()) return@setPositiveButton
+                val title = nameIn.text.toString().trim().ifEmpty { code }
+                val key = keyIn.text.toString().trim()
+                store.upsertRoom(code, title, key)
+                network.subscribeRoom(code, key)
+                renderRooms()
+            }.setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun promptText(title: String, initial: String, onSave: (String) -> Unit) {
+        val input = EditText(this).apply { setText(initial) }
+        AlertDialog.Builder(this).setTitle(title).setView(input)
+            .setPositiveButton("حفظ") { _, _ ->
+                val v = input.text.toString().trim()
+                if (v.isNotEmpty()) onSave(v)
+            }.setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun getStringSet(key: String): MutableSet<String> =
+        prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+
+    private fun toggleInSet(key: String, value: String) {
+        val set = getStringSet(key)
+        if (!set.add(value)) set.remove(value)
+        prefs.edit().putStringSet(key, set).apply()
+    }
+
+    private fun dp(v: Int): Int = UiStyle.dp(this, v)
+
+    override fun onDestroy() {
+        super.onDestroy()
+        network.stopAll()
+        store.close()
+    }
+}
