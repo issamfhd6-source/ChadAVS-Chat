@@ -1,515 +1,480 @@
 package com.chadavs.chat
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
-import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-class MainActivity : Activity() {
+class ChatActivity : Activity() {
 
-    private lateinit var prefs: SharedPreferences
     private lateinit var store: MessageStore
     private lateinit var network: NetworkManager
-    private lateinit var roomsContainer: LinearLayout
-    private lateinit var statusView: TextView
-    private lateinit var chipsRow: LinearLayout
-    private lateinit var searchInput: EditText
+    private lateinit var voiceRecorder: VoiceRecorder
+    private lateinit var messagesContainer: LinearLayout
+    private lateinit var scrollView: ScrollView
+    private lateinit var subtitleView: TextView
+    private lateinit var pinnedBar: TextView
+    private lateinit var messageInput: EditText
+    private lateinit var replyBar: LinearLayout
+    private lateinit var replyTextView: TextView
+    private lateinit var attachBtn: TextView
 
+    private var roomId = "chadavs-general"
+    private var roomTitle = "محادثة"
+    private var encKey = ""
+    private var myId = ""
+    private var myName = ""
     private var isDark = true
-    private var viewMode = "normal" // normal | archived | vault
-    private var searchQuery = ""
-    private var appUnlocked = false
+    private var searchFilter = ""
+    private var replyToUid = ""
+    private var replyPreview = ""
+    private var lastTypingSent = 0L
+
     private val timeFormat = SimpleDateFormat("hh:mm a", Locale("ar"))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ErrorLogger.init(this)
-        ChadNotifier.ensureChannel(this)
         SecurityVault.applyScreenSecurity(this)
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
 
-        prefs = getSharedPreferences("chadavs_prefs", Context.MODE_PRIVATE)
+        val prefs = getSharedPreferences("chadavs_prefs", Context.MODE_PRIVATE)
         isDark = prefs.getBoolean("dark_theme", true)
         UiStyle.applySystemBars(this, isDark)
+        myId = prefs.getString("user_id", "user") ?: "user"
+        myName = prefs.getString("user_name", "مستخدم CHAD") ?: "مستخدم CHAD"
+
+        roomId = intent.getStringExtra("room_id") ?: "chadavs-general"
+        roomTitle = intent.getStringExtra("room_title") ?: roomId
+
         store = MessageStore(this)
-
-        val myId = prefs.getString("user_id", null) ?: UUID.randomUUID().toString().also {
-            prefs.edit().putString("user_id", it).apply()
-        }
-        val myName = prefs.getString("user_name", null) ?: "CHAD_${(100..999).random()}".also {
-            prefs.edit().putString("user_name", it).apply()
-        }
-
-        if (store.getAllRooms().isEmpty()) {
-            store.upsertRoom("chadavs-general", "مجلس CHAD A.V.S العام", "")
-        }
+        store.markRoomRead(roomId)
+        BackupManager.purgeExpiredMessages(this, store, roomId)
+        encKey = store.getRoom(roomId)?.encryptionKey ?: ""
+        voiceRecorder = VoiceRecorder(this)
 
         buildUi()
-        if (SecurityVault.isAppLockEnabled(this)) {
-            SecurityVault.promptUnlock(
-                this,
-                title = "قفل تطبيق CHAD A.V.S 🔒",
-                onSuccess = { appUnlocked = true; renderRooms() },
-                onCancel = { finish() }
-            )
-        } else {
-            appUnlocked = true
-        }
+        renderMessages()
 
         network = NetworkManager(
             context = applicationContext,
             myId = myId,
             myName = myName,
             onMessageReceived = { msg ->
-                val isCurrentRoom = ChatActivity.activeRoomId == msg.roomId
-                val isMuted = getStringSet("muted_rooms").contains(msg.roomId)
-                val isLocked = SecurityVault.isRoomLocked(this, msg.roomId)
-                store.saveMessage(msg, incrementUnread = !isCurrentRoom)
-
-                if (!isCurrentRoom && !isMuted) {
-                    val roomTitle = if (isLocked) "محادثة مخفية" else (store.getRoom(msg.roomId)?.title ?: msg.roomId)
-                    val preview = when {
-                        isLocked -> "🔒 رسالة جديدة مشفّرة"
-                        msg.msgType == "voice" -> "🎤 رسالة صوتية"
-                        msg.msgType == "image" -> "🖼️ صورة"
-                        msg.msgType == "file" -> "📄 ملف: ${msg.text}"
-                        else -> msg.text
+                if (msg.roomId == roomId) {
+                    store.saveMessage(msg, incrementUnread = false)
+                    runOnUiThread {
+                        ChadNotifier.playQuickFeedback(this)
+                        renderMessages()
                     }
-                    ChadNotifier.showIncomingNotification(
-                        this, msg.roomId, roomTitle,
-                        if (isLocked) "CHAD Vault" else msg.senderName, preview
-                    )
-                    ChadNotifier.playQuickFeedback(this)
+                    network.sendAckPacket(roomId, msg.msgUid, 3, encKey)
                 }
-                runOnUiThread { renderRooms() }
             },
-            onStatusUpdate = { uid, st -> store.updateMessageStatus(uid, st) },
-            onTyping = { _, _ -> },
-            onCallInvite = { _, caller, isVideo, callCode ->
-                runOnUiThread { showIncomingCallDialog(caller, isVideo, callCode) }
+            onStatusUpdate = { uid, st ->
+                store.updateMessageStatus(uid, st)
+                runOnUiThread { renderMessages() }
+            },
+            onTyping = { rId, sender ->
+                if (rId == roomId && sender.isNotEmpty()) {
+                    runOnUiThread { subtitleView.text = "$sender يكتب الآن..." }
+                    subtitleView.postDelayed({ updateSubtitle() }, 2500)
+                }
+            },
+            onCallInvite = { rId, caller, isVideo, callCode ->
+                if (rId == roomId) {
+                    runOnUiThread {
+                        AlertDialog.Builder(this)
+                            .setTitle("مكالمة ${if (isVideo) "فيديو 🎥" else "صوتية 📞"} واردة")
+                            .setMessage("من: $caller")
+                            .setPositiveButton("رد") { _, _ -> openCallScreen(callCode, isVideo, caller) }
+                            .setNegativeButton("رفض", null).show()
+                    }
+                }
             },
             onConnectionState = { connected ->
-                runOnUiThread {
-                    statusView.text = if (connected) "● متصل الآن • تشفير AES-256" else "○ جاري الاتصال..."
-                    statusView.setTextColor(Color.parseColor(if (connected) "#00F5C4" else "#F5B041"))
-                }
+                runOnUiThread { updateSubtitle(connected) }
             }
         )
-        network.startForRooms(store.getAllRooms())
+        network.subscribeRoom(roomId, encKey)
     }
 
     override fun onResume() {
         super.onResume()
-        SecurityVault.applyScreenSecurity(this)
-        UiStyle.applySystemBars(this, isDark)
-        if (appUnlocked) renderRooms()
+        activeRoomId = roomId
+        store.markRoomRead(roomId)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (activeRoomId == roomId) activeRoomId = null
     }
 
     private fun buildUi() {
-        val rootFrame = FrameLayout(this).apply { background = ChadLogoBackground(isDark) }
-        val mainCol = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            background = ChadLogoBackground(isDark)
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = UiStyle.headerGradient(isDark)
-            setPadding(dp(16), dp(14), dp(14), dp(14))
+            setPadding(dp(10), dp(12), dp(10), dp(12))
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val titleCol = LinearLayout(this).apply {
+        val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+            }
+        }
+        infoCol.addView(TextView(this).apply {
+            text = roomTitle
+            setTextColor(Color.WHITE)
+            textSize = 16.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+        })
+        subtitleView = TextView(this).apply {
+            setTextColor(Color.parseColor("#B8E6DC"))
+            textSize = 11f
+        }
+        infoCol.addView(subtitleView)
+        updateSubtitle()
+
+        header.addView(UiStyle.iconPill(this, "↩", isDark, 38) { finish() })
+        header.addView(infoCol)
+        header.addView(UiStyle.iconPill(this, "📞", isDark, 38) { startCall(false) })
+        header.addView(UiStyle.iconPill(this, "🎥", isDark, 38) { startCall(true) })
+        header.addView(UiStyle.iconPill(this, "⋮", isDark, 38) { showMenuDialog() })
+
+        pinnedBar = TextView(this).apply {
+            background = UiStyle.glassCard(this@ChatActivity, "#CC12303D", "#3300E5B4", 0f, 1)
+            setTextColor(Color.parseColor("#00F5C4"))
+            textSize = 12f
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            maxLines = 1
+            setOnClickListener {
+                BackupManager.setPinnedText(this@ChatActivity, roomId, "")
+                updatePinnedBar()
+            }
+        }
+        updatePinnedBar()
+
+        scrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            isFillViewport = true
+        }
+        messagesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        scrollView.addView(messagesContainer)
+
+        replyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = UiStyle.glassCard(this@ChatActivity, "#EE112835", "#3300E5B4", 12f)
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        replyTextView = TextView(this).apply {
+            setTextColor(Color.parseColor("#00F5C4"))
+            textSize = 12f
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleCol.addView(TextView(this).apply {
-            text = "CHAD A.V.S"
-            setTextColor(Color.WHITE)
-            textSize = 21f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            letterSpacing = 0.06f
-        })
-        statusView = TextView(this).apply {
-            text = "○ جاري الاتصال..."
-            setTextColor(Color.parseColor("#B8DCD5"))
-            textSize = 11.5f
-        }
-        titleCol.addView(statusView)
+        replyBar.addView(replyTextView)
+        replyBar.addView(UiStyle.iconPill(this, "✕", isDark, 30) { clearReply() })
 
-        header.addView(titleCol)
-        header.addView(UiStyle.iconPill(this, if (isDark) "☀" else "🌙", isDark) {
-            isDark = !isDark
-            prefs.edit().putBoolean("dark_theme", isDark).apply()
-            UiStyle.applySystemBars(this, isDark)
-            buildUi()
-            renderRooms()
-        })
-        header.addView(UiStyle.iconPill(this, "⚙", isDark) { showSettingsDialog() })
-
-        val searchBox = LinearLayout(this).apply {
-            setPadding(dp(14), dp(10), dp(14), dp(6))
+        val inputBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor(if (isDark) "#E607141D" else "#F2FFFFFF"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            gravity = Gravity.CENTER_VERTICAL
         }
-        searchInput = EditText(this).apply {
-            hint = "🔎  ابحث عن محادثة..."
-            setHintTextColor(Color.parseColor(if (isDark) "#8DA6B2" else "#5D7480"))
-            setTextColor(if (isDark) Color.WHITE else Color.parseColor("#0D1F28"))
-            textSize = 14f
+
+        messageInput = EditText(this).apply {
+            hint = "اكتب رسالة..."
+            setHintTextColor(Color.parseColor("#8CA1AC"))
+            setTextColor(if (isDark) Color.WHITE else Color.parseColor("#11212A"))
+            textSize = 15f
+            maxLines = 4
             background = UiStyle.glassCard(
-                this@MainActivity,
-                if (isDark) "#9910212C" else "#DDFFFFFF",
-                if (isDark) "#2B00E5B4" else "#260F6B5B",
+                this@ChatActivity,
+                if (isDark) "#AA152A38" else "#EFF3F6",
+                if (isDark) "#2B00E5B4" else "#220F6B5B",
                 22f
             )
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            setText(searchQuery)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(5), 0, dp(5), 0)
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
-                    searchQuery = s?.toString()?.trim() ?: ""
-                    renderRooms()
+                    val now = System.currentTimeMillis()
+                    if (!s.isNullOrEmpty() && now - lastTypingSent > 2500L) {
+                        lastTypingSent = now
+                        network.sendTyping(roomId, encKey)
+                    }
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
-        searchBox.addView(searchInput)
 
-        chipsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(14), dp(4), dp(14), dp(8))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        roomsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(2), dp(12), dp(90))
-        }
-        scroll.addView(roomsContainer)
-
-        mainCol.addView(header)
-        mainCol.addView(searchBox)
-        mainCol.addView(chipsRow)
-        mainCol.addView(scroll)
-
-        val fab = TextView(this).apply {
-            text = "+"
-            textSize = 28f
-            typeface = Typeface.DEFAULT_BOLD
+        attachBtn = UiStyle.iconPill(this, "📎", isDark, 40) { showAttachMenu() }
+        val sendBtn = TextView(this).apply {
+            text = "➤"
+            textSize = 18f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#041B15"))
-            background = UiStyle.gradientPill(this@MainActivity, "#00F5C4", "#00C2A8", 30f)
-            elevation = dp(8).toFloat()
-            layoutParams = FrameLayout.LayoutParams(dp(58), dp(58)).apply {
-                gravity = Gravity.BOTTOM or Gravity.END
-                setMargins(dp(20), dp(20), dp(20), dp(22))
-            }
-            setOnClickListener { showAddRoomDialog() }
+            background = UiStyle.gradientPill(this@ChatActivity, "#00F5C4", "#00C2A8", 22f)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginStart = dp(4) }
+            setOnClickListener { sendTextMessage(messageInput.text.toString().trim()) }
         }
 
-        rootFrame.addView(mainCol)
-        rootFrame.addView(fab)
-        setContentView(rootFrame)
+        inputBar.addView(UiStyle.iconPill(this, "😊", isDark, 40) { showEmojiGrid() })
+        inputBar.addView(messageInput)
+        inputBar.addView(attachBtn)
+        inputBar.addView(sendBtn)
+
+        root.addView(header)
+        root.addView(pinnedBar)
+        root.addView(scrollView)
+        root.addView(replyBar)
+        root.addView(inputBar)
+        setContentView(root)
     }
 
-    private fun renderRooms() {
-        val archived = getStringSet("archived_rooms")
-        val pinned = getStringSet("pinned_rooms")
-        val muted = getStringSet("muted_rooms")
-        val locked = SecurityVault.getLockedRooms(this)
-        val allRooms = store.getAllRooms()
+    private fun renderMessages() {
+        messagesContainer.removeAllViews()
+        store.getMessages(roomId, searchFilter).forEach { addBubble(it) }
+        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    }
 
-        val normalCount = allRooms.count { !archived.contains(it.roomId) && !locked.contains(it.roomId) }
-        val archCount = allRooms.count { archived.contains(it.roomId) && !locked.contains(it.roomId) }
-        val vaultCount = allRooms.count { locked.contains(it.roomId) }
-
-        chipsRow.removeAllViews()
-        chipsRow.addView(UiStyle.chipText(this, "المحادثات ($normalCount)", viewMode == "normal", isDark) {
-            viewMode = "normal"; renderRooms()
-        })
-        chipsRow.addView(UiStyle.chipText(this, "📦 الأرشيف ($archCount)", viewMode == "archived", isDark) {
-            viewMode = "archived"; renderRooms()
-        })
-        chipsRow.addView(UiStyle.chipText(this, "🔐 الخزنة ($vaultCount)", viewMode == "vault", isDark) {
-            SecurityVault.promptUnlock(this, "فتح الخزنة المخفية 🔐", onSuccess = {
-                viewMode = "vault"; renderRooms()
-            })
-        })
-
-        val filtered = allRooms.filter { room ->
-            val inBucket = when (viewMode) {
-                "vault" -> locked.contains(room.roomId)
-                "archived" -> archived.contains(room.roomId) && !locked.contains(room.roomId)
-                else -> !archived.contains(room.roomId) && !locked.contains(room.roomId)
-            }
-            val matchSearch = searchQuery.isEmpty() ||
-                room.title.contains(searchQuery, ignoreCase = true) ||
-                room.roomId.contains(searchQuery, ignoreCase = true)
-            inBucket && matchSearch
-        }.sortedWith(compareByDescending<ChatRoom> { pinned.contains(it.roomId) }.thenByDescending { it.lastTimestamp })
-
-        roomsContainer.removeAllViews()
-        if (filtered.isEmpty()) {
-            roomsContainer.addView(TextView(this).apply {
-                text = when (viewMode) {
-                    "vault" -> "🔐 الخزنة المخفية فارغة"
-                    "archived" -> "📦 لا توجد محادثات مؤرشفة"
-                    else -> "اضغط + بالأسفل لبدء محادثة جديدة"
-                }
-                setTextColor(Color.parseColor(if (isDark) "#B2C5CE" else "#425660"))
-                gravity = Gravity.CENTER
-                textSize = 14f
-                setPadding(dp(20), dp(48), dp(20), dp(20))
-            })
-            return
+    private fun addBubble(msg: ChatMessage) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (msg.isMine) Gravity.START else Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(4), 0, dp(4)) }
         }
 
-        val palette = arrayOf(
-            Pair("#00F5C4", "#00B894"), Pair("#54A0FF", "#2E86DE"),
-            Pair("#FF9F43", "#EE5253"), Pair("#A29BFE", "#6C5CE7"),
-            Pair("#48DBFB", "#0ABDE3"), Pair("#F368E0", "#B33771")
-        )
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiStyle.chatBubble(this@ChatActivity, msg.isMine, isDark)
+            setPadding(dp(12), dp(8), dp(12), dp(7))
+            setOnLongClickListener { showMessageActions(msg); true }
+        }
 
-        filtered.forEach { room ->
-            val pair = palette[(room.roomId.hashCode() and 0x7FFFFFFF) % palette.size]
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                background = UiStyle.glassCard(
-                    this@MainActivity,
-                    if (isDark) "#B810222E" else "#E6FFFFFF",
-                    if (isDark) "#2B00E5B4" else "#1F0F6B5B",
-                    18f
-                )
-                setPadding(dp(12), dp(12), dp(12), dp(12))
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, dp(4), 0, dp(4)) }
-                setOnClickListener {
-                    store.markRoomRead(room.roomId)
-                    startActivity(Intent(this@MainActivity, ChatActivity::class.java).apply {
-                        putExtra("room_id", room.roomId)
-                        putExtra("room_title", room.title)
-                    })
-                }
-                setOnLongClickListener { showRoomActions(room); true }
-            }
-
-            val avatar = TextView(this).apply {
-                text = room.title.take(1).uppercase(Locale.getDefault())
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                background = UiStyle.gradientPill(this@MainActivity, pair.first, pair.second, 24f, "#55FFFFFF")
-                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) }
-            }
-
-            val mid = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val flags = buildString {
-                if (pinned.contains(room.roomId)) append("📌 ")
-                if (locked.contains(room.roomId)) append("🔐 ")
-                if (room.encryptionKey.isNotBlank()) append("🔒 ")
-                if (muted.contains(room.roomId)) append("🔇 ")
-            }
-            mid.addView(TextView(this).apply {
-                text = "$flags${room.title}"
-                setTextColor(if (isDark) Color.WHITE else Color.parseColor("#0E1D26"))
-                textSize = 15.5f
+        if (!msg.isMine) {
+            val senderColors = arrayOf("#00F5C4", "#54A0FF", "#FF9F43", "#F368E0", "#48DBFB", "#A29BFE")
+            val sc = senderColors[(msg.senderId.hashCode() and 0x7FFFFFFF) % senderColors.size]
+            bubble.addView(TextView(this).apply {
+                text = msg.senderName
+                setTextColor(Color.parseColor(sc))
+                textSize = 11.5f
                 typeface = Typeface.DEFAULT_BOLD
             })
-            mid.addView(TextView(this).apply {
-                text = room.lastMessage.ifBlank { "رمز الغرفة: ${room.roomId}" }
-                setTextColor(Color.parseColor(if (isDark) "#9EB7C4" else "#4D6470"))
-                textSize = 12.5f
+        }
+
+        if (msg.replyPreview.isNotBlank()) {
+            bubble.addView(TextView(this).apply {
+                text = "↩ ${msg.replyPreview}"
+                setTextColor(Color.parseColor(if (isDark) "#BFEFE4" else "#2B5B4E"))
+                textSize = 11f
+                background = UiStyle.glassCard(this@ChatActivity, "#33000000", "#2200E5B4", 8f)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
                 maxLines = 1
             })
-
-            val right = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.END
-            }
-            right.addView(TextView(this).apply {
-                text = if (room.lastTimestamp > 0) timeFormat.format(Date(room.lastTimestamp)) else ""
-                setTextColor(Color.parseColor(if (isDark) "#86A3B0" else "#5D7480"))
-                textSize = 11f
-            })
-            if (room.unreadCount > 0) {
-                right.addView(TextView(this).apply {
-                    text = room.unreadCount.toString()
-                    setTextColor(Color.parseColor("#041B15"))
-                    textSize = 11f
-                    typeface = Typeface.DEFAULT_BOLD
-                    background = UiStyle.gradientPill(this@MainActivity, "#00F5C4", "#00C2A8", 12f)
-                    setPadding(dp(8), dp(2), dp(8), dp(2))
-                })
-            }
-
-            card.addView(avatar); card.addView(mid); card.addView(right)
-            roomsContainer.addView(card)
         }
-    }
 
-    private fun showRoomActions(room: ChatRoom) {
-        val archived = getStringSet("archived_rooms")
-        val pinned = getStringSet("pinned_rooms")
-        val muted = getStringSet("muted_rooms")
-        val locked = SecurityVault.isRoomLocked(this, room.roomId)
-        val options = arrayOf(
-            if (pinned.contains(room.roomId)) "إلغاء التثبيت" else "تثبيت بالأعلى 📌",
-            if (locked) "إخراج من الخزنة المخفية 🔓" else "قفل وإخفاء بالخزنة 🔐",
-            if (archived.contains(room.roomId)) "استعادة من الأرشيف ↩" else "أرشفة 📦",
-            if (muted.contains(room.roomId)) "إلغاء كتم الإشعارات 🔔" else "كتم الإشعارات 🔇",
-            "حذف المحادثة 🗑"
-        )
-        AlertDialog.Builder(this).setTitle(room.title).setItems(options) { _, which ->
-            when (which) {
-                0 -> toggleInSet("pinned_rooms", room.roomId)
-                1 -> {
-                    if (!SecurityVault.hasPin(this)) {
-                        SecurityVault.promptSetPin(this) {
-                            SecurityVault.toggleRoomLocked(this, room.roomId); renderRooms()
+        when {
+            msg.msgType == "voice" && msg.mediaBase64.isNotEmpty() -> {
+                bubble.addView(TextView(this).apply {
+                    text = "▶ تشغيل رسالة صوتية 🎤"
+                    textSize = 13f
+                    setTextColor(Color.WHITE)
+                    background = UiStyle.gradientPill(this@ChatActivity, "#00A884", "#007F6B", 14f)
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    setOnClickListener {
+                        text = "⏸ جاري التشغيل..."
+                        voiceRecorder.playBase64(msg.mediaBase64) {
+                            runOnUiThread { text = "▶ تشغيل رسالة صوتية 🎤" }
                         }
-                        return@setItems
                     }
-                    SecurityVault.toggleRoomLocked(this, room.roomId)
-                }
-                2 -> toggleInSet("archived_rooms", room.roomId)
-                3 -> toggleInSet("muted_rooms", room.roomId)
-                4 -> store.deleteRoom(room.roomId)
-            }
-            renderRooms()
-        }.show()
-    }
-
-    private fun showSettingsDialog() {
-        val lockTxt = if (SecurityVault.isAppLockEnabled(this)) "تعطيل قفل التطبيق" else "تفعيل قفل التطبيق 🔒"
-        val secTxt = if (SecurityVault.isSecureScreenEnabled(this)) "السماح بلقطات الشاشة" else "منع لقطات الشاشة 🛡"
-        val opts = arrayOf(
-            "تغيير اسمي الظاهر", lockTxt, secTxt, "تغيير رمز الخزنة (PIN)",
-            "تصدير نسخة احتياطية مشفّرة", "استرجاع نسخة احتياطية", "عرض سجل الأخطاء"
-        )
-        AlertDialog.Builder(this).setTitle("إعدادات CHAD A.V.S").setItems(opts) { _, which ->
-            when (which) {
-                0 -> promptText("تغيير اسمي", prefs.getString("user_name", "") ?: "") {
-                    prefs.edit().putString("user_name", it).apply(); network.myName = it
-                }
-                1 -> {
-                    val en = !SecurityVault.isAppLockEnabled(this)
-                    if (en && !SecurityVault.hasPin(this)) SecurityVault.promptSetPin(this) {
-                        SecurityVault.setAppLockEnabled(this, true)
-                    } else SecurityVault.setAppLockEnabled(this, en)
-                }
-                2 -> {
-                    SecurityVault.setSecureScreenEnabled(this, !SecurityVault.isSecureScreenEnabled(this))
-                    SecurityVault.applyScreenSecurity(this)
-                }
-                3 -> SecurityVault.promptSetPin(this)
-                4 -> promptText("كلمة مرور النسخة", "") { pass ->
-                    val f = BackupManager.exportEncrypted(this, store, pass)
-                    Toast.makeText(this, if (f != null) "تم الحفظ: ${f.name}" else "فشل التصدير", Toast.LENGTH_LONG).show()
-                }
-                5 -> promptText("كلمة مرور النسخة", "") { pass ->
-                    val res = BackupManager.importEncrypted(this, store, pass)
-                    Toast.makeText(this, if (res >= 0) "تم استرجاع $res رسالة ✅" else "تعذر الاسترجاع", Toast.LENGTH_LONG).show()
-                    renderRooms()
-                }
-                6 -> AlertDialog.Builder(this).setTitle("سجل الأخطاء")
-                    .setMessage(ErrorLogger.readLogs())
-                    .setPositiveButton("إغلاق", null)
-                    .setNeutralButton("مسح") { _, _ -> ErrorLogger.clearLogs() }.show()
-            }
-        }.show()
-    }
-
-     private fun showIncomingCallDialog(caller: String, isVideo: Boolean, callCode: String) {
-        AlertDialog.Builder(this)
-            .setTitle("مكالمة ${if (isVideo) "فيديو 🎥" else "صوتية 📞"} واردة")
-            .setMessage("من: $caller")
-            .setPositiveButton("رد") { _, _ ->
-                startActivity(Intent(this, CallActivity::class.java).apply {
-                    putExtra("call_code", callCode)
-                    putExtra("is_video", isVideo)
-                    putExtra("caller_name", caller)
                 })
             }
-            .setNegativeButton("رفض", null).show()
-    }
-
-    private fun showAddRoomDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(4))
+            msg.msgType == "image" && msg.mediaBase64.isNotEmpty() -> {
+                try {
+                    val bytes = Base64.decode(msg.mediaBase64, Base64.NO_WRAP)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    bubble.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        adjustViewBounds = true
+                        maxWidth = (resources.displayMetrics.widthPixels * 0.65).toInt()
+                        maxHeight = dp(240)
+                        setOnClickListener {
+                            val full = ImageView(this@ChatActivity).apply {
+                                setImageBitmap(bmp)
+                                adjustViewBounds = true
+                                setPadding(dp(8), dp(8), dp(8), dp(8))
+                            }
+                            AlertDialog.Builder(this@ChatActivity).setView(full)
+                                .setPositiveButton("إغلاق", null).show()
+                        }
+                    })
+                } catch (_: Exception) {
+                    bubble.addView(TextView(this).apply { text = "🖼️ صورة" })
+                }
+            }
+            msg.msgType == "file" -> {
+                bubble.addView(TextView(this).apply {
+                    text = "📄 ${msg.text}"
+                    textSize = 13.5f
+                    setTextColor(Color.WHITE)
+                    background = UiStyle.glassCard(this@ChatActivity, "#44000000", "#4400E5B4", 10f)
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                })
+            }
+            else -> {
+                bubble.addView(TextView(this).apply {
+                    text = msg.text
+                    setTextColor(if (isDark) Color.WHITE else Color.parseColor("#11212A"))
+                    textSize = 15f
+                    maxWidth = (resources.displayMetrics.widthPixels * 0.78).toInt()
+                })
+            }
         }
-        val nameIn = EditText(this).apply { hint = "اسم الشخص أو المحادثة" }
-        val codeIn = EditText(this).apply { hint = "رمز الغرفة الفريد (مشترك بينكما فقط)" }
-        val keyIn = EditText(this).apply { hint = "مفتاح التشفير السري (اختياري AES-256)" }
-        layout.addView(nameIn); layout.addView(codeIn); layout.addView(keyIn)
 
-        AlertDialog.Builder(this).setTitle("محادثة جديدة (شخصية أو مجموعة)").setView(layout)
-            .setPositiveButton("فتح") { _, _ ->
-                val code = codeIn.text.toString().trim()
-                if (code.isEmpty()) return@setPositiveButton
-                val title = nameIn.text.toString().trim().ifEmpty { code }
-                val key = keyIn.text.toString().trim()
-                store.upsertRoom(code, title, key)
-                network.subscribeRoom(code, key)
-                renderRooms()
-            }.setNegativeButton("إلغاء", null).show()
+        val star = if (BackupManager.isStarred(this, msg.msgUid)) "⭐ " else ""
+        val tick = if (msg.isMine) (if (msg.status >= 2) " ✓✓" else " ✓") else ""
+        bubble.addView(TextView(this).apply {
+            text = "$star${timeFormat.format(Date(msg.timestamp))}$tick"
+            setTextColor(
+                if (msg.isMine && msg.status == 3) Color.parseColor("#53BDEB")
+                else Color.parseColor(if (isDark) "#B2CBD6" else "#5D727D")
+            )
+            textSize = 10f
+            gravity = Gravity.END
+            setPadding(0, dp(3), 0, 0)
+        })
+
+        row.addView(bubble)
+        messagesContainer.addView(row)
     }
 
-    private fun promptText(title: String, initial: String, onSave: (String) -> Unit) {
-        val input = EditText(this).apply { setText(initial) }
-        AlertDialog.Builder(this).setTitle(title).setView(input)
-            .setPositiveButton("حفظ") { _, _ ->
-                val v = input.text.toString().trim()
-                if (v.isNotEmpty()) onSave(v)
-            }.setNegativeButton("إلغاء", null).show()
+    private fun showAttachMenu() {
+        val labelVoice = if (voiceRecorder.isRecording) "⏹ إيقاف وإرسال الصوت" else "🎤 تسجيل رسالة صوتية"
+        val items = arrayOf("🖼️ إرسال صورة", labelVoice, "📄 إرسال ملف صغير", "⚡ ردود سريعة جاهزة")
+        AlertDialog.Builder(this).setTitle("إرفاق").setItems(items) { _, i ->
+            when (i) {
+                0 -> startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }, REQ_IMAGE)
+                1 -> toggleVoiceRecording()
+                2 -> startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { type = "*/*" }, REQ_FILE)
+                3 -> {
+                    val quick = BackupManager.getQuickReplies()
+                    AlertDialog.Builder(this).setTitle("رد سريع").setItems(quick) { _, idx ->
+                        sendTextMessage(quick[idx])
+                    }.show()
+                }
+            }
+        }.show()
     }
 
-    private fun getStringSet(key: String): MutableSet<String> =
-        prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
-
-    private fun toggleInSet(key: String, value: String) {
-        val set = getStringSet(key)
-        if (!set.add(value)) set.remove(value)
-        prefs.edit().putStringSet(key, set).apply()
+    private fun showEmojiGrid() {
+        val emojis = arrayOf(
+            "😀","😂","😍","🥰","😎","🤩","😢","😭","😡","🤔","🤗","🙏",
+            "👍","👎","👏","🤝","💪","🔥","❤️","💚","💙","💔","⭐","✨",
+            "🎉","🥳","🌹","☕","📱","🔒","🎤","📞","🎥","✅","❌","⚡"
+        )
+        val grid = GridLayout(this).apply {
+            columnCount = 6
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("الإيموجي").setView(grid).create()
+        emojis.forEach { e ->
+            grid.addView(TextView(this).apply {
+                text = e
+                textSize = 24f
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { messageInput.append(e); dialog.dismiss() }
+            })
+        }
+        dialog.show()
     }
 
-    private fun dp(v: Int): Int = UiStyle.dp(this, v)
-
-    override fun onDestroy() {
-        super.onDestroy()
-        network.stopAll()
-        store.close()
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        try {
+            if (requestCode == REQ_IMAGE) {
+                val input = contentResolver.openInputStream(uri) ?: return
+                val bmp = BitmapFactory.decodeStream(input)
+                input.close()
+                if (bmp == null) return
+                val ratio = minOf(1f, 360f / maxOf(bmp.width, bmp.height))
+                val scaled = Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt(), (bmp.height * ratio).toInt(), true)
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
+                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                sendMediaMessage("image", "صورة", b64)
+            } else if (requestCode == REQ_FILE) {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+                if (bytes.size > 120_000) {
+                    Toast.makeText(this, "الملف كبير (الحد الأقصى 120 كيلوبايت)", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
+                sendMediaMessage("file", name, b64)
+            }
+        } catch (e: Exception) {
+            ErrorLogger.logError("AttachResult", e)
+            Toast.makeText(this, "تعذر قراءة الملف", Toast.LENGTH_SHORT).show()
+        }
     }
-}
+
+    private fun sendTextMessage(text: String) {
+        if (text.isEmpty()) return
+        val msg = ChatMessage(
+            msgUid = UUID.randomUUID().toString(), roomId = roomId, senderId = myId,
+            senderName = myName, text = text, msgType = "text", isMine = true,
+            timestamp = System.currentTimeMillis(), status = 1,
+            replyToUid = replyToUid, replyPreview = replyPreview
+        )
+        messageInput.setText(""); clearReply()
+        store.saveMessage(msg, 
