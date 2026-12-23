@@ -416,4 +416,66 @@ class MainActivity : Activity() {
     }
 
     private fun showCloudDialog() {
-  
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+        val urlIn = EditText(this).apply {
+            hint = "Project URL (https://xxx.supabase.co)"
+            setText(CloudStorage.getUrl(this@MainActivity))
+        }
+        val keyIn = EditText(this).apply {
+            hint = "anon public key"
+            setText(CloudStorage.getKey(this@MainActivity))
+        }
+        layout.addView(urlIn); layout.addView(keyIn)
+        AlertDialog.Builder(this).setTitle("إعدادات السحابة (Supabase)").setView(layout)
+            .setPositiveButton("حفظ") { _, _ ->
+                CloudStorage.saveConfig(this, urlIn.text.toString(), keyIn.text.toString())
+                Toast.makeText(this, "تم حفظ إعدادات السحابة", Toast.LENGTH_SHORT).show()
+            }.setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun showIncomingCallDialog(caller: String, isVideo: Boolean, callCode: String) {
+        AlertDialog.Builder(this)
+            .setTitle("مكالمة ${if (isVideo) "فيديو" else "صوتية"} واردة")
+            .setMessage("من: $caller")
+            .setPositiveButton("رد") { _, _ ->
+                startActivity(Intent(this, CallActivity::class.java).apply {
+                    putExtra("call_code", callCode); putExtra("is_video", isVideo); putExtra("caller_name", caller)
+                })
+            }.setNegativeButton("رفض", null).show()
+    }
+
+    private fun showAddRoomDialog() {
+        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(12), dp(18), dp(4)) }
+        val nameIn = EditText(this).apply { hint = "اسم الشخص أو المحادثة" }
+        val codeIn = EditText(this).apply { hint = "رمز الغرفة الفريد" }
+        val keyIn = EditText(this).apply { hint = "مفتاح التشفير السري (اختياري)" }
+        layout.addView(nameIn); layout.addView(codeIn); layout.addView(keyIn)
+        AlertDialog.Builder(this).setTitle("محادثة جديدة").setView(layout)
+            .setPositiveButton("فتح") { _, _ ->
+                val code = codeIn.text.toString().trim(); if (code.isEmpty()) return@setPositiveButton
+                store.upsertRoom(code, nameIn.text.toString().trim().ifEmpty { code }, keyIn.text.toString().trim())
+                network.subscribeRoom(code, keyIn.text.toString().trim()); renderRooms()
+            }.setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun promptText(title: String, initial: String, onSave: (String) -> Unit) {
+        val input = EditText(this).apply { setText(initial) }
+        AlertDialog.Builder(this).setTitle(title).setView(input)
+            .setPositiveButton("حفظ") { _, _ -> input.text.toString().trim().takeIf { it.isNotEmpty() }?.let(onSave) }
+            .setNegativeButton("إلغاء", null).show()
+    }
+
+    private fun getStringSet(key: String): MutableSet<String> =
+        prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+
+    private fun toggleInSet(key: String, value: String) {
+        val set = getStringSet(key); if (!set.add(value)) set.remove(value)
+        prefs.edit().putStringSet(key, set).apply()
+    }
+
+    private fun dp(v: Int): Int = UiStyle.dp(this, v)
+
+    override fun onDestroy() { super.onDestroy(); network.stopAll(); store.close() }
+}
