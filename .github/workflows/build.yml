@@ -1,1 +1,131 @@
+name: Build CHAD A.V.S Chat APK
 
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded project ZIP
+        shell: bash
+        run: |
+          ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE ..."
+            rm -rf _src
+            mkdir -p _src
+            unzip -oq "$ZIP_FILE" -d _src
+            rm -rf app settings.gradle.kts build.gradle.kts
+            cp -r _src/* .
+            rm -rf _src
+          else
+            echo "No ZIP found in repo root, using existing files."
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Accept Android SDK Licenses
+        run: |
+          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          fi
+
+      - name: Prepare Signing Keystore (if configured)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            KS="${{ runner.temp }}/release.keystore"
+            python3 -c 'import base64,os; s="".join(os.environ["KEYSTORE_BASE64"].split()); d=base64.b64decode(s); d=base64.b64decode(d) if d[:1]==b"M" else d; open(os.environ["RUNNER_TEMP"]+"/release.keystore","wb").write(d); print("Size:",len(d),"First:",d[0])'
+            echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS"
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        id: build_apk
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          SETTINGS_FILE=$(find . -maxdepth 4 -name "settings.gradle.kts" | head -n 1)
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          if [ "${{ steps.signing.outputs.mode }}" == "release" ]; then
+            gradle -p "$PROJECT_DIR" assembleRelease --stacktrace 2>&1 | tee build_full.log
+          else
+            gradle -p "$PROJECT_DIR" assembleDebug --stacktrace 2>&1 | tee build_full.log
+          fi
+          if [ "$PROJECT_DIR" != "." ]; then
+            mkdir -p app/build/outputs/apk
+            cp -r "$PROJECT_DIR/app/build/outputs/apk/"* app/build/outputs/apk/ || true
+          fi
+
+      - name: Generate Build Error Report
+        if: always()
+        shell: bash
+        run: |
+          REPORT="BUILD_ERROR_REPORT.txt"
+          echo "=== تقرير بناء تطبيق CHAD A.V.S Chat ===" > "$REPORT"
+          echo "التاريخ: $(date -u)" >> "$REPORT"
+          echo "وضع البناء: ${{ steps.signing.outputs.mode }}" >> "$REPORT"
+          echo "النتيجة: ${{ steps.build_apk.outcome }}" >> "$REPORT"
+          echo "" >> "$REPORT"
+          if [ "${{ steps.build_apk.outcome }}" == "success" ]; then
+            echo "تم البناء بنجاح بدون أي أخطاء!" >> "$REPORT"
+          else
+            grep -nE "FAILURE:|What went wrong:|e: file:|error:|ERROR:|Exception:" build_full.log | tail -n 60 >> "$REPORT" || true
+            echo "" >> "$REPORT"
+            tail -n 40 build_full.log >> "$REPORT" || true
+          fi
+
+      - name: Upload Error Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-Error-Report
+          path: |
+            BUILD_ERROR_REPORT.txt
+            build_full.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload Debug APK
+        if: success() && steps.signing.outputs.mode == 'debug'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChadAVS-Chat-Debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Upload Signed Release APK
+        if: success() && steps.signing.outputs.mode == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChadAVS-Chat-Signed-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+          
