@@ -12,6 +12,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Extract uploaded project ZIP
+        run: |
+          if [ -f "ChadAVS-Chat-Glass-v1.1.0-fixed.zip" ]; then
+            unzip -o "ChadAVS-Chat-Glass-v1.1.0-fixed.zip"
+          fi
+          
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
